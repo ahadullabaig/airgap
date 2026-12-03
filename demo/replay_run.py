@@ -11,11 +11,12 @@ import json
 import sys
 import time
 
-DIM, BOLD, YELLOW, RESET = "\033[2m", "\033[1m", "\033[33m", "\033[0m"
+DIM, BOLD, YELLOW, RED, RESET = "\033[2m", "\033[1m", "\033[33m", "\033[31m", "\033[0m"
 
 
-def mmss(s):
-    return f"{int(s) // 60}:{int(s) % 60:02d}"
+def mmss(s):  # rounded to the second, as run_mission.clock writes the report's times
+    s = int(round(s))
+    return f"{s // 60}:{s % 60:02d}"
 
 
 def main():
@@ -29,9 +30,13 @@ def main():
 
     print(f"{BOLD}Replay of a recorded run{RESET} {DIM}({a.run_json}){RESET}")
     print(f"{v['path']}: {mmss(v['duration_s'])} of video, {v['width']}x{v['height']}, "
-          f"{len(run['windows'])} windows; network blocked: {run['offline_guard']}\n")
+          f"{len(run['windows'])} windows; offline guard {'on' if run['offline_guard'] else 'off'}\n")
     wait(t["model_load"])
     for w in run["windows"]:
+        if "caption" not in w:  # run_mission records a failed window with its error and no timings
+            print(f"{DIM}{mmss(w['start_s'])}-{mmss(w['end_s'])}{RESET}  {RED}could not be captioned{RESET}"
+                  f"  {DIM}{w.get('error', '')}{RESET}")
+            continue
         wait(w["decode_s"] + w["preprocess_s"] + w["generate_s"])
         flag = f"  {YELLOW}uncertain (log-prob {w['mean_logprob']:.2f}){RESET}" if w["uncertain"] else ""
         print(f"{DIM}{mmss(w['start_s'])}-{mmss(w['end_s'])}{RESET}  {w['caption']}{flag}")

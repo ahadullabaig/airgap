@@ -166,6 +166,10 @@ def analyse(run: dict) -> dict:
     caption_vocab = set().union(*cw) if cw else set()
     summary = run["summary"]["text"] if isinstance(run["summary"], dict) else run["summary"]
     raw = run["summary"].get("raw", summary) if isinstance(run["summary"], dict) else summary
+    # How the report's summary differs from the raw output. run_mission.trim_summary joins whitespace, then, if
+    # the token limit was hit, cuts back to the last sentence end or, when there is none, appends " ...".
+    flat = " ".join(raw.split())
+    trim = None if flat == summary.strip() else "ellipsis" if summary.strip() == flat + " ..." else "cut"
     attributed = []
     for s in sentences(summary):
         sc = content(s)
@@ -193,6 +197,8 @@ def analyse(run: dict) -> dict:
         "post_hoc": True,
         "cutoff": run["uncertainty"]["cutoff"],
         "timeline": timeline,
+        "failed": [{"index": w["index"], "start_s": w["start_s"], "end_s": w["end_s"], "error": w.get("error", "")}
+                   for w in run["windows"] if "caption" not in w],
         "language": {
             "captions": len(wins),
             "failed": len(run["windows"]) - len(wins),
@@ -212,7 +218,8 @@ def analyse(run: dict) -> dict:
         "summary": {
             "text": summary,
             "raw": raw,
-            "trimmed": raw.strip() != summary.strip(),
+            "trimmed": trim is not None,
+            "trim": trim,  # None, "cut" (back to the last full sentence) or "ellipsis" (no sentence end: " ..." added)
             "sentences": attributed,
             "repeated_4gram_share": repeated_4gram_share(raw),
             "unsupported_words": sorted({u for a in attributed for u in a["unsupported"]}),

@@ -3,6 +3,7 @@
 <head>
 <meta charset="utf-8">
 <title>airgap: what the model wrote</title>
+<link rel="icon" href="data:,">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <style>
   :root {
@@ -100,15 +101,6 @@
   .phr:last-child { border: 0; }
   .phr q { font-style: italic; }
   .phr .wins { font-size: 12px; color: var(--muted); }
-  .cards { display: grid; grid-template-columns: repeat(auto-fill, minmax(420px, 1fr)); gap: 16px; }
-  .card { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 16px 18px; }
-  .card h3 { font-size: 16px; }
-  .card .what { margin: 6px 0 10px; }
-  .card .here, .card .eval { font-size: 13.5px; padding: 8px 10px; border-radius: 8px; margin-top: 8px; }
-  .card .here { background: var(--accent-soft); }
-  .card .eval { background: var(--soft); border: 1px solid var(--line); }
-  .card .here b, .card .eval b { display: block; font-size: 11px; text-transform: uppercase; letter-spacing: .05em; color: var(--muted); margin-bottom: 2px; }
-  .card .ref { font-size: 12px; color: var(--muted); margin-top: 8px; }
   .formula { font-family: "Cambria Math", "STIX Two Math", serif; font-size: 16px; background: var(--soft); padding: 6px 10px; border-radius: 6px; display: inline-block; margin: 4px 0; }
   .posthoc { font-size: 12px; color: var(--muted); border-top: 1px solid var(--line); padding-top: 10px; margin-top: 4px; }
   .empty { color: var(--muted); padding: 40px; text-align: center; }
@@ -201,11 +193,22 @@ file.onchange = () => file.files[0] && upload(file.files[0]);
 ["dragleave", "drop"].forEach(t => drop.addEventListener(t, e => { e.preventDefault(); drop.classList.remove("over"); }));
 drop.addEventListener("drop", e => e.dataTransfer.files[0] && upload(e.dataTransfer.files[0]));
 
+const VIDEO_EXT = [".mp4", ".webm", ".mkv", ".mov", ".avi", ".m4v"];  // as dashboard.py's VIDEO_EXT
+let uploading = false;
 async function upload(f) {
-  const box = $("#jobbox");
+  const box = $("#jobbox"), ext = (f.name.match(/\.[^.]+$/) || [""])[0].toLowerCase();
+  // The server's cheap refusals, checked here first so a large video is not sent only to be turned away.
+  const why = !VIDEO_EXT.includes(ext) ? `not a video file type this dashboard accepts: ${ext || "(none)"}`
+    : STATUS && !(STATUS.model && STATUS.venv) ? "cannot caption here: needs the model in models/ and the .venv (uv sync). Saved runs still open."
+    : uploading || ["uploading", "running"].includes(STATUS?.job?.state) ? "a run is already in progress" : null;
+  if (why) return box.replaceChildren(el("p", { class: "err" }, why));
+  uploading = true;
   box.replaceChildren(el("p", { class: "note" }, `Copying ${f.name}…`));
-  try { await api("/api/upload", { method: "POST", headers: { "X-Filename": f.name }, body: f }); pollJob(); }
-  catch (e) { box.replaceChildren(el("p", { class: "err" }, e.message)); }
+  try {  // a header value must be Latin-1, so the name goes URL-encoded (dashboard.py decodes it)
+    await api("/api/upload", { method: "POST", headers: { "X-Filename": encodeURIComponent(f.name) }, body: f });
+    await status(); pollJob();
+  } catch (e) { box.replaceChildren(el("p", { class: "err" }, e.message)); }
+  finally { uploading = false; }
 }
 
 function pollJob() {
@@ -214,7 +217,7 @@ function pollJob() {
     const s = await status(), j = s.job; if (!j) return;
     const n = j.log.filter(l => /^\[\d+\/\d+\]/.test(l)).length;
     const head = j.state === "running" ? (n ? `Captioning ${j.name}: ${n} windows so far` : `Loading the model for ${j.name}…`)
-      : j.state === "done" ? `Done in ${j.seconds} s` : j.state === "failed" ? `Failed (exit ${j.returncode})` : j.state;
+      : j.state === "done" ? `Done in ${j.seconds} s` : j.state === "failed" ? (j.error ? `Failed: ${j.error}` : `Failed (exit ${j.returncode})`) : j.state;
     const log = el("pre", { class: "log" }, j.log.filter(l => !/Loading weights/.test(l)).slice(-60).join("\n"));
     $("#jobbox").replaceChildren(el("p", { class: j.state === "failed" ? "err" : "note" }, head), log);
     log.scrollTop = log.scrollHeight;
@@ -224,11 +227,18 @@ function pollJob() {
 
 // ---------- shared pieces ----------
 function highlight(caption, spans) {
+  // Overlapping matches ("fire" and "fire trucks") become one mark that names every event they raised.
+  const marks = [];
+  for (const s of [...spans].sort((a, b) => a.start - b.start || b.end - a.end)) {
+    const m = marks[marks.length - 1];
+    if (m && s.start < m.end) { m.end = Math.max(m.end, s.end); if (!m.events.includes(s.event)) m.events.push(s.event); }
+    else marks.push({ start: s.start, end: s.end, events: [s.event] });
+  }
   const out = []; let i = 0;
-  for (const s of spans) {
-    if (s.start < i) continue;
-    out.push(caption.slice(i, s.start), el("mark", { title: `event word → "${s.event}"` }, caption.slice(s.start, s.end), el("sup", {}, s.event)));
-    i = s.end;
+  for (const m of marks) {
+    const label = m.events.join("; ");
+    out.push(caption.slice(i, m.start), el("mark", { title: `event word → "${label}"` }, caption.slice(m.start, m.end), el("sup", {}, label)));
+    i = m.end;
   }
   out.push(caption.slice(i)); return out;
 }
@@ -246,18 +256,23 @@ const tile = (v, k) => el("div", { class: "tile" }, el("div", { class: "v" }, v)
 const chips = toks => el("div", { class: "chips" }, toks.map(t => el("span", { class: "chip" }, t)));
 const wlink = i => el("a", { class: "j", onclick: () => seek(i) }, clock(R.diag.timeline.find(w => w.index === i)?.start_s ?? 0));
 const verdictOf = i => R.e3?.timeline?.[String(i)];
+const trimNote = trim => trim === "cut" ? " · cut back to its last full sentence"
+  : trim === "ellipsis" ? " · hit the token limit with no full sentence to cut back to, so “...” was added" : "";
 function seek(i) {
   sel = i;
+  if (tab === "how") return render();                      // the How tab follows the chosen window; it has no player
+  if (tab !== "report") { tab = "report"; render(); }       // the player and the timeline are on the Report tab
   const w = R.diag.timeline.find(w => w.index === i);
   if (video && w) { video.currentTime = w.start_s + 0.01; video.play(); }
-  if (tab === "how") render();
   const row = $(`#w${i}`); row && row.scrollIntoView({ block: "center", behavior: "smooth" });
 }
 
 // ---------- open a run ----------
 async function openRun(id) {
   current = id; history.replaceState(null, "", "#run=" + encodeURIComponent(id)); loadRuns();
-  R = await api("/api/run?id=" + encodeURIComponent(id));
+  const run = await api("/api/run?id=" + encodeURIComponent(id));
+  if (id !== current) return;                               // another run was chosen while this one loaded
+  R = run;
   sel = R.diag.timeline[0]?.index ?? 0;
   video = R.has_video ? el("video", { controls: "", preload: "metadata", src: "/video?id=" + encodeURIComponent(id) }) : null;
   if (video) video.addEventListener("timeupdate", () => {
@@ -270,15 +285,20 @@ async function openRun(id) {
 
 const TABS = [["report", "Report"], ["how", "How it was written"], ["language", "Language & redundancy"],
   ["summary", "Summary anatomy"], ["judged", "Judged against the video"], ["kernels", "GPU kernels"],
-  ["bus", "Memory & bus"], ["math", "Math"], ["concepts", "Course concepts"]];
+  ["bus", "Memory & bus"], ["math", "Math"]];
 
 function render() {
+  const views = { report: viewReport, how: viewHow, language: viewLanguage, summary: viewSummary, judged: viewJudged,
+    kernels: viewKernels, bus: viewBus, math: viewMath };
+  // A run without E3 judgments has no Judged tab, and a #...&tab= link may name no tab at all: show the report.
+  if (!views[tab] || (tab === "judged" && !R.e3)) tab = "report";
   const tabs = el("div", { class: "tabs" }, TABS.filter(([k]) => k !== "judged" || R.e3).map(([k, label]) =>
     el("button", { class: k === tab ? "on" : "", onclick: () => { tab = k; render(); } }, label)));
-  const body = { report: viewReport, how: viewHow, language: viewLanguage, summary: viewSummary, judged: viewJudged,
-    kernels: viewKernels, bus: viewBus, math: viewMath, concepts: viewConcepts }[tab]();
+  const noCaptions = !R.diag.timeline.length && ["how", "language", "summary"].includes(tab);
+  const body = noCaptions ? el("section", {}, el("p", { class: "note" }, "No window of this run was captioned, so there is nothing to show here. The Report tab lists the windows that failed."))
+    : views[tab]();
   const foot = el("p", { class: "posthoc" }, "Event highlights, distinct-n, novelty, recurring phrases, similarity, summary anatomy and attribution are post hoc presentation aids, written after the demo videos were scored; they are not part of the evaluation. Word-overlap measures are lexical: they flag paraphrases and miss contradictions made of caption words.");
-  $("#main").replaceChildren(tabs, ...[body].flat(), foot);
+  $("#main").replaceChildren(tabs, ...[body].flat().filter(x => x != null && x !== false), foot);  // replaceChildren would print null
 }
 
 // ---------- tab: report ----------
@@ -288,19 +308,23 @@ function viewReport() {
   const summary = el("section", {}, el("h2", {}, "Summary (written by the model from its own captions)"),
     S.sentences.map(s => el("div", { class: "sent" }, el("div", {}, underline(s.sentence, s.unsupported)),
       el("div", { class: "src" }, s.best_window == null ? "no caption shares its content words" : ["closest caption: ", wlink(s.best_window), ` (${s.overlap} content words shared)`]))),
-    el("div", { class: "note", style: "margin-top:8px" }, `Repeated 4-grams in the raw summary: ${pct(rep)}`, rep > 0.3 ? " (degenerate: greedy decoding is looping)" : "", S.trimmed ? " · cut back to its last full sentence" : ""),
+    el("div", { class: "note", style: "margin-top:8px" }, `Repeated 4-grams in the raw summary: ${pct(rep)}`, rep > 0.3 ? " (degenerate: greedy decoding is looping)" : "", trimNote(S.trim)),
     el("div", { class: "meter" }, el("div", { style: `width:${Math.min(100, rep * 100)}%;background:${rep > 0.3 ? "var(--bad)" : "var(--accent)"}` })));
+  const failedRows = (d.failed || []).map(f => [f.index, el("tr", { id: `w${f.index}` },
+    el("td", { class: "t" }, `${clock(f.start_s)}–${clock(f.end_s)}`), el("td", {}),
+    el("td", { class: "note" }, "this window could not be captioned"),
+    el("td", {}, el("span", { class: "tag unc", title: f.error }, "failed")))]);
   const rows = d.timeline.map(w => {
     const v = verdictOf(w.index);
-    return el("tr", { class: "row", id: `w${w.index}`, onclick: () => seek(w.index) },
+    return [w.index, el("tr", { class: "row", id: `w${w.index}`, onclick: () => seek(w.index) },
       el("td", { class: "t" }, `${clock(w.start_s)}–${clock(w.end_s)}`),
       el("td", { class: "conf", title: `mean token log-probability ${fmt(w.mean_logprob, 3)}; cutoff ${fmt(cut, 3)}` }, cbar(w.mean_logprob, cut), el("div", { class: "cnum" }, fmt(w.mean_logprob))),
       el("td", {}, highlight(w.caption, w.events)),
       el("td", {}, w.uncertain && el("span", { class: "tag unc" }, "low confidence"),
         w.near_copy && el("span", { class: "tag copy", title: `content-word overlap with the previous caption: ${w.sim_prev}` }, "near-copy"),
         w.truncated && el("span", { class: "tag cut" }, "cut off"),
-        v && el("span", { class: "tag " + v.verdict, title: v.note || "" }, v.verdict)));
-  });
+        v && el("span", { class: "tag " + v.verdict, title: v.note || "" }, v.verdict)))];
+  }).concat(failedRows).sort((a, b) => a[0] - b[0]).map(([, row]) => row);
   return [
     el("div", { class: "grid2" }, el("section", {}, media), summary),
     el("section", {}, el("h2", {}, "Timeline: one caption per window"),
@@ -362,10 +386,11 @@ function viewHow() {
         el("div", { class: "io" }, el("b", {}, "matches here"), el("span", {}, w.events.length ? highlight(w.caption, w.events) : "none")),
         el("details", {}, el("summary", {}, "all event patterns"), el("table", {}, evs.map(e => el("tr", {}, el("td", {}, e.label), el("td", {}, el("code", {}, e.pattern))))))),
       el("div", { class: "step" }, el("h3", {}, "Write the summary from the captions (text only)"),
-        el("p", {}, `After all windows, the same model gets no images: only the ${d.timeline.length} timestamped captions inside the instruction below, and writes at most ${R.summary_cfg.max_new_tokens} tokens, greedily.`),
+        el("p", {}, `After all windows, the same model gets no images: only the ${d.timeline.length} timestamped captions inside the instruction below, and writes ${R.summary_cfg.max_new_tokens ? `at most ${R.summary_cfg.max_new_tokens} tokens` : "a summary"}, greedily.`),
         el("div", { class: "io" },
           el("b", {}, "prompt length"), el("span", {}, R.summary_cfg.prompt_tokens ? `${R.summary_cfg.prompt_tokens} tokens as recorded${R.tokens.summary_prompt_count ? ` (${R.tokens.summary_prompt_count} for the text alone; the rest is the chat template's role markers)` : ""}` : "–"),
-          el("b", {}, "limit reached"), el("span", {}, R.summary_cfg.truncated ? "yes: the output was cut back to its last full sentence" : "no")),
+          el("b", {}, "limit reached"), el("span", {}, !R.summary_cfg.truncated ? "no" : R.diag.summary.trim === "cut" ? "yes: the output was cut back to its last full sentence"
+            : R.diag.summary.trim === "ellipsis" ? "yes, with no full sentence to cut back to: the report keeps the output whole and adds “...”" : "yes")),
         el("details", {}, el("summary", {}, "the full summary prompt, exactly as the model saw it"), el("pre", { class: "block" }, R.summary_prompt || "–")),
         el("div", { class: "io" }, el("b", {}, "raw output"), el("span", {}, raw), el("b", {}, "in the report"), el("span", {}, final))),
       el("div", { class: "step" }, el("h3", {}, "Assemble the report from a fixed template"),
@@ -500,14 +525,7 @@ function viewJudged() {
         : el("p", { class: "note" }, "none"))];
 }
 
-// ---------- tab: concepts ----------
-function card(title, what, here, evalTxt, ref, label = "In the evaluation") {
-  return el("div", { class: "card" }, el("h3", {}, title), el("div", { class: "what" }, what),
-    here && el("div", { class: "here" }, el("b", {}, "In this run"), here),
-    evalTxt && el("div", { class: "eval" }, el("b", {}, label), evalTxt),
-    ref && el("div", { class: "ref" }, ref));
-}
-// Numbers from the paper's generated macros (P) and the related bus study's (Q), with their source files.
+// ---------- numbers from the generated macros (also used by dashboard_extra.js) ----------
 const macro = (set, n) => EVAL?.[set]?.[n]?.value ?? "–";
 const P = n => macro("paper", n), Q = n => macro("related", n);
 const num = v => parseFloat(String(v).replace(/,/g, ""));
@@ -516,175 +534,6 @@ const srcs = (set, names) => {
   return f.length ? (set === "related" ? "Simulation numbers from the bus study's " : "Numbers from ") + f.join(", ") + "." : "";
 };
 const hasRelated = () => EVAL?.related && Object.keys(EVAL.related).length > 0;
-const group = (title, intro, cards) => [el("h2", { style: "margin:22px 0 6px;font-size:14px;color:var(--ink)" }, title), el("p", { class: "note", style: "margin:0 0 12px" }, intro), el("div", { class: "cards" }, cards)];
-
-function viewConcepts() {
-  return [
-    ...group("Text and generation", "How the model reads, writes and is judged; every card ties a concept to this run.", conceptsText()),
-    ...group("Computing in parallel", "The vision encoder's attention, written as GPU kernels from naive to fused, measured on this project's GPU.", conceptsParallel()),
-    ...group("Memory, buses and power", hasRelated() ? "Where data lives and how it moves: the GPU measurements, and a companion simulation of a drone SoC whose camera DMA, IMU and NPU share one memory bus." : "Where data lives and how it moves, from the GPU measurements.", conceptsMemory())];
-}
-
-function conceptsParallel() {
-  const pw = R.per_window_s, ridge = num(P("PeakTflops")) * 1000 / num(P("DramGBs"));
-  const qkvoMB = 4 * 12 * 1024 * 64 * 4 / 1e6, gflop = num(P("AttnGflop"));
-  const aiUnfused = gflop * 1e3 / (num(P("NxNMB")) + qkvoMB), aiFused = gflop * 1e3 / qkvoMB;
-  const amdahl = 1 / (1 - num(P("AttnCaptionMeasPct")) / 100);
-  const used = R.settings.frames / (R.settings.window_s * (R.video.fps || 30));
-  return [
-    card("SIMT: threads, warps and blocks",
-      "A GPU runs thousands of threads. Groups of 32 (a warp) execute in lock step, and blocks of warps are scheduled onto streaming multiprocessors (16 on the measured RTX 3050 Laptop GPU). Designing a kernel means choosing what each thread, warp and block owns.",
-      null,
-      `V1 gives one thread per attention score, one warp per softmax row (three passes) and one thread per output element. V3 gives each block of ${P("VthreeThreads")} threads ${P("VthreeRows")} query rows and walks the keys in tiles of ${P("VthreeKeys")}. All versions passed ${P("TestChecks")} checks on ${P("TestCases")} cases against a float64 reference (worst error ${P("TestWorstErr")}×10${"⁻" + String(P("TestWorstExp")).replace("-", "").replace(/\d/g, c => "⁰¹²³⁴⁵⁶⁷⁸⁹"[c])}).`,
-      srcs("paper", ["VthreeThreads", "TestChecks"]), "Measured on the GPU"),
-    card("The roofline: compute-bound or memory-bound?",
-      [el("div", { class: "formula" }, "time ≥ max( FLOPs ÷ peak compute , bytes ÷ memory bandwidth )"), " A kernel's arithmetic intensity (FLOPs per byte moved) says which limit it meets first. Below the ridge point it waits on memory; above, on arithmetic."],
-      null,
-      `Peak ${P("PeakTflops")} TFLOPS (FMA, at ${P("PeakGhz")} GHz) over ${P("DramGBs")} GB/s puts the ridge near ${fmt(ridge, 0)} FLOP/byte. Attention at the encoder's shape is ${P("AttnGflop")} GFLOP. Storing the N×N matrix adds ${P("NxNMB")} MB of traffic, about ${fmt(aiUnfused, 0)} FLOP/byte: memory-bound. Touching only Q, K, V and O (${fmt(qkvoMB, 1)} MB) gives about ${fmt(aiFused, 0)}: compute-bound. (Intensities derived here from the paper's numbers.)`,
-      srcs("paper", ["PeakTflops", "NxNMB", "AttnGflop"]), "Measured on the GPU"),
-    card("Memory hierarchy and tiling",
-      "Global memory is large and slow; shared memory and registers are small and fast. Tiling loads a block of data once into shared memory and reuses it many times, so each byte fetched from DRAM feeds many FLOPs.",
-      null,
-      `At ${P("PinMhz")} MHz the naive V1 takes ${P("PinVoneMs")} ms and the tiled V2 ${P("PinVtwoMs")} ms (${fmt(num(P("PinVoneMs")) / num(P("PinVtwoMs")), 1)}× faster). V1's L1 load path is ${P("VoneLonePct")}% busy while its FMA pipe is ${P("VoneFmaPct")}% busy, and ${P("VoneGlobalLo")}–${P("VoneGlobalHi")}% of its warp stalls wait on global memory. V2 uses ${P("VtwoTile")} shared-memory tiles, each thread accumulating an ${P("VtwoThreadTile")} block from float4 reads.`,
-      srcs("paper", ["PinVoneMs", "VoneLonePct", "VoneGlobalLo", "VtwoTile"]), "Measured on the GPU"),
-    card("Kernel fusion and the online softmax",
-      [el("div", { class: "formula" }, "m′ = max(m, x),  ℓ′ = ℓ·e", el("sup", {}, "m−m′"), " + e", el("sup", {}, "x−m′")), " Fusing the three phases into one kernel keeps intermediate results on chip. The online softmax makes this possible: it keeps a running maximum and sum and rescales the partial output whenever the maximum changes, so it never needs the whole row at once."],
-      null,
-      `V3 removes ${P("NxNMB")} MB of N×N traffic, worth ${P("NxNFloorMs")} ms at full bandwidth, yet at equal clock it saves only ${P("PinSavingMs")} ms over V2 (${P("PinVthreeOverVtwoPct")}%), because it runs at ${P("PinVthreeOver")}× its compute floor. Removing traffic only pays if the arithmetic keeps up.`,
-      srcs("paper", ["NxNMB", "PinSavingMs", "PinVthreeOver"]), "Measured on the GPU"),
-    card("Occupancy and latency hiding",
-      "An SM hides memory latency by switching to another ready warp. How many warps fit (occupancy) is limited by each block's registers and shared memory. Low occupancy leaves the SM idle while warps wait.",
-      null,
-      `V3 needs ${P("VthreeSmemKB")} KB of shared memory per block, so only one block of eight warps fits per SM. At one head and small N, V3 is ${P("VthreeSmallLo")}–${P("VthreeSmallHi")}× slower than V2: its large tiles give too few blocks for 16 SMs. Doubling the occupancy of V2's output kernel made it no faster, so occupancy is not always the limit.`,
-      srcs("paper", ["VthreeSmemKB", "VthreeSmallLo"]), "Measured on the GPU"),
-    card("Fixed costs: kernel launches and host–device copies",
-      "Every kernel launch costs time, and data must cross from host memory to the GPU before any kernel can use it. For small kernels these fixed costs can dominate.",
-      R.timing_s ? `Loading the model's weights onto the GPU took ${fmt(R.timing_s.model_load, 1)} s, paid once per run and amortised over ${R.settings.windows} windows.` : null,
-      `A launch costs ${P("LaunchUs")} µs (${P("LaunchSyncUs")} µs with a synchronise). Empty kernels launched exactly like V1–V3 cost ${P("FixedVoneUs")}, ${P("FixedVtwoUs")} and ${P("FixedVthreeUs")} µs, at most ${P("PinFixedMaxPct")}% of a call. Copying the inputs in takes ${P("CopyInMs")} ms and the output back ${P("CopyOutMs")} ms, about as long as the fused kernel itself (${P("DepVthreeMs")} ms): keep data on the GPU.`,
-      srcs("paper", ["LaunchUs", "FixedVoneUs", "CopyInMs"]), "Measured on the GPU"),
-    card("Amdahl's law: speed up what takes the time",
-      [el("div", { class: "formula" }, "speed-up = 1 ÷ ( (1 − p) + p ÷ s )"), " Speeding up a part that takes a fraction p of the time by a factor s can never give more than 1 ÷ (1 − p) overall."],
-      pw?.median ? `Here a window took ${fmt(pw.median, 2)} s (median): ${fmt(pw.generate_median, 2)} s generating text and ${fmt(pw.decode_median, 2)} s decoding video. Generation, which is mostly the language model, is ${pct(pw.generate_median / pw.median)} of it.` : null,
-      `A caption takes ${P("EsTotalMs")} ms: generating about ${P("EsTokens")} tokens ${P("EsGenPct")}%, preprocessing ${P("EsPrePct")}%, the vision encoder ${P("EsEncPct")}%, decoding ${P("EsDecPct")}%, reading the prompt ${P("EsPrefillPct")}%. Attention is ${P("EncAttnPct")}% of the encoder, about ${P("AttnCaptionMeasPct")}% of a caption, so even infinitely fast attention gives at most ${fmt(amdahl, 2)}×.`,
-      srcs("paper", ["EsTotalMs", "EncAttnPct", "AttnCaptionMeasPct"]), "Measured on the GPU"),
-    card("Measuring fairly: clocks, power caps and repeated samples",
-      "A laptop GPU changes its clock with load and power (DVFS), so two kernels can run at different clocks and a timing difference may be clock, not code. Fair comparisons pin the clock, warm up, repeat and interleave samples, and check the clock during each one.",
-      null,
-      `Unpinned, V3 ran at ${P("DepVthreeGhz")} GHz and V2 at ${P("DepVtwoGhz")} GHz, which made V3 look ${P("DepSavingMs")} ms faster. Pinned at ${P("PinMhz")} MHz the saving is ${P("PinSavingMs")} ms. The protocol takes ${P("ProtoSamples")} interleaved samples of about ${P("ProtoSampleMs")} ms, rejects clock drift above ${P("ProtoClockTolPct")}%, and repeated runs agree within ${P("RepeatMaxPct")}%.`,
-      srcs("paper", ["DepVthreeGhz", "PinMhz", "ProtoSamples", "RepeatMaxPct"]), "Measured on the GPU"),
-    card("Precision and tensor cores",
-      "Lower-precision formats (bfloat16, FP16) halve memory traffic and unlock tensor cores, matrix units much faster than ordinary CUDA cores. The cost is rounding error, which has to be checked.",
-      `This run's model runs in ${R.settings.dtype || "bfloat16"}.`,
-      `In bfloat16, PyTorch's flash-attention kernel takes ${P("BfFlashMs")} ms (${P("BfFlashTflops")} TFLOPS on tensor cores), ${P("VthreeOverFlash")}× faster than the FP32 V3 on CUDA cores. Even PyTorch's FP32 memory-efficient kernel uses tensor cores (tensor pipe ${P("BeffTensorPct")}% active) while keeping FP32-level error.`,
-      srcs("paper", ["BfFlashMs", "VthreeOverFlash", "BeffTensorPct"]), "Measured on the GPU"),
-    card("Skip work, or do less of it?",
-      "Video frames are redundant, so a gated kernel could recompute only the tokens that changed. The fair test is against the simple alternative at equal cost: run the dense model on fewer frames.",
-      `This run reads ${R.settings.frames} frames per ${fmt(R.settings.window_s, 1)} s window, about ${pct(used, 1)} of the video's frames: “fewer frames” is already the design.`,
-      `At equal cost, gated designs had the lower error in ${P("TierBLower")} of ${P("TierBSettings")} settings (stale rows) and ${P("TierCLower")} of ${P("TierCSettings")} (token deltas). Caption quality showed no detected change even with each frame encoded up to a second late.`,
-      srcs("paper", ["TierBLower", "TierCLower"]), "Measured on the GPU")];
-}
-
-function conceptsMemory() {
-  const rel = hasRelated(), mem = R.memory_mib?.torch_peak_allocated;
-  const cards = [
-    card("Memory capacity",
-      "Device memory is a hard limit: an algorithm whose intermediate data grows with the square of the input fails at some size, however fast it is.",
-      mem ? `This run's peak was ${fmt(mem, 0)} MiB allocated by PyTorch on the ${R.env.gpu || "GPU"}.` : null,
-      `An N×N score matrix takes 4N² bytes. V1 and V2 store one and run out of the 4 GB between N = ${P("VoneOomLo")} and ${P("VoneOomHi")}; PyTorch's math backend stores two and fails between ${P("BmathOomLo")} and ${P("BmathOomHi")}. The fused V3 stores none and runs at N = 32,768 (${P("VthreeBigNMs")} ms for one head).`,
-      srcs("paper", ["VoneOomLo", "BmathOomLo", "VthreeBigNMs"]), "Measured on the GPU"),
-    card("Caches and the memory hierarchy",
-      "Caches keep recently used lines close to the processor. A hit is cheap; a miss goes to the next level, and miss-status holding registers (MSHRs) let several misses be outstanding at once so their latencies overlap.",
-      null,
-      [`On the GPU, V1's operands do come from L1 as the cost model assumed (L2 only ${P("VoneLtwoPct")}% busy), but the L1 load path saturates (${P("VoneLonePct")}% busy).`,
-        rel ? " In the bus simulation, a 16 KB 4-way cache with 32-byte lines and MSHRs sits in front of the SDRAM; in the ablations, cache size and MSHR count barely moved the results." : ""],
-      srcs("paper", ["VoneLtwoPct"]), rel ? "Measured and simulated" : "Measured on the GPU"),
-    card("Power, DVFS and the power cap",
-      [el("div", { class: "formula" }, "P = P", el("sub", {}, "static"), " + α C V² f + e", el("sub", {}, "bit"), " · r", el("sub", {}, "DRAM")), " Dynamic power grows with activity, capacitance, voltage squared and frequency. Under a power cap, a governor lowers the clock when the load rises, shrinking capacity just as demand grows."],
-      null,
-      [`On the GPU, the power cap held V2 at ${P("DepVtwoGhz")} GHz and V3 at ${P("DepVthreeGhz")} GHz.`,
-        rel ? ` In the bus simulation, a governor steps the clock among 50, 67 and 100 MHz to hold its cap. That moved the saturation knee from ${Q("kneePinnedFps")} fps (clock pinned) to ${Q("kneeFps")} fps, more than any arbitration policy changed anything.` : ""],
-      [srcs("paper", ["DepVtwoGhz"]), rel ? " " + srcs("related", ["kneeFps", "kneePinnedFps"]) : ""].join(""), rel ? "Measured and simulated" : "Measured on the GPU")];
-  if (!rel) return cards;
-  cards.unshift(
-    card("DMA and bus masters",
-      "A DMA engine moves data between a device and memory without the CPU copying each word. When several masters (camera DMA, sensors, an accelerator) share one non-preemptive bus, a burst of B bytes holds the bus for B ÷ bandwidth, and everyone else waits.",
-      R.per_window_s?.decode_median != null ? `This pipeline has the same producer–consumer shape: video is decoded on the CPU (${fmt(R.per_window_s.decode_median, 2)} s per window), then frames move to the GPU for the model.` : null,
-      `The simulated SoC has a camera DMA writing 640×640 frames in bursts, a 1 kHz IMU writing 32-byte packets with a 1 ms deadline, and an NPU reading frame tiles, all on one 16-bit SDRAM path. There were ${Q("nRuns")} simulator runs over ${Q("nClips")} aerial clips.`,
-      srcs("related", ["nRuns", "nClips"]), "In the bus simulation"),
-    card("Bus arbitration",
-      "An arbiter decides which waiting master gets the bus next: fixed priority, round-robin, capping bursts into short pieces, splitting bursts only when urgent traffic is waiting, or least-slack-first (deadline-aware). Each trades the tail latency of one master against another's throughput.",
-      null,
-      `IMU 99th-percentile latency at ${Q("policyFps")} fps: fixed priority ${Q("imuFPOneTwenty")} µs, round-robin ${Q("imuRROneTwenty")}, capped ${Q("imuCapOneTwenty")}, adaptive splitting ${Q("imuAdaptOneTwenty")}, deadline-aware ${Q("imuEdfOneTwenty")}. Near overload, least-slack-first starves the IMU: ${Q("imuEdfOneEighty")} µs at 180 fps, past its deadline.`,
-      srcs("related", ["imuFPOneTwenty"]), "In the bus simulation"),
-    card("Burst size, blocking and bus efficiency",
-      [el("div", { class: "formula" }, "η(B) = B ÷ (B + B", el("sub", {}, "o"), "),   W", el("sub", {}, "FP"), " ≤ t", el("sub", {}, "a"), " + B", el("sub", {}, "max"), " ÷ BW"), " Long bursts use the bus efficiently (the fixed overhead B", el("sub", {}, "o"), " is paid less often), but a short urgent request can wait behind a whole burst."],
-      null,
-      `Under fixed priority the IMU's tail grows ${Q("hOneFpSlope")} ns per byte of camera burst. Capping bursts removes the dependence (${Q("hOneCapSlope")} ns/byte). With the clock pinned the fixed-priority tail is ${Q("pinFPPNinetyNine")} µs, at the analytic bound of ${Q("predFPBound")} µs.`,
-      srcs("related", ["hOneFpSlope", "pinFPPNinetyNine", "predFPBound"]), "In the bus simulation"),
-    card("Bandwidth, utilisation and the saturation knee",
-      [el("div", { class: "formula" }, "ρ = demand ÷ (bandwidth · η)"), " As utilisation ρ approaches 1, queues grow without bound; past it, something must be dropped. Bandwidth alone predicts the knee; the real one comes earlier, because of row activations, compute time and the clock."],
-      null,
-      `Frames start dropping at ${Q("kneeFps")} fps, against ${Q("kneePredFps")} fps predicted from bandwidth alone, and ${Q("kneePinnedFps")} fps with the clock pinned. On the GPU, the attention kernels' memory side is measured at ${P("DramGBs")} GB/s.`,
-      srcs("related", ["kneeFps", "kneePredFps"]), "In the bus simulation"),
-    card("Queueing and where stalls come from",
-      "Attributing every stall to a cause (arbitration, waiting behind your own earlier requests, the burst already on the bus, cache misses, DRAM) shows what a design change can and cannot fix.",
-      null,
-      `Arbitration and own-queue time dominate under every policy; burst blocking, which every scheduler targets, is at most a few percent. At equal bandwidth and energy, adaptive splitting cut the IMU tail by ${Q("dImuAdaptOneTwentyAbs")} µs against matched frame dropping, under 1% of a 1 ms deadline. The queue limit, which is frame dropping, decides freshness; the arbiter only decides the IMU tail.`,
-      srcs("related", ["dImuAdaptOneTwentyAbs"]), "In the bus simulation"));
-  return cards;
-}
-
-function conceptsText() {
-  const d = R.diag, L = d.language, S = d.summary, A = S.anatomy, T = d.timeline, E1 = EVAL?.e1, E2 = EVAL?.e2, E3 = EVAL?.e3, U = EVAL?.uncertainty;
-  const toks = R.tokens.captions, capTokMean = toks ? mean(toks) : null;
-  const ev = Object.fromEntries(L.event_word_counts);
-  const sel1 = E1?.selection?.map(c => `${c.id} ${fmt(c.CIDEr, 3)}`).join(", ");
-  const sel2 = E2?.selection?.map(c => `${c.id} ${fmt(c.macro_f1, 3)}`).join(", ");
-  const verd = E3?.total?.verdicts;
-  return [
-    card("Tokens: how the model reads and writes",
-      ["Language models don't see words. Text is split into subword tokens by byte-pair encoding (BPE): frequent words are one token, rare ones are split into pieces. Every length limit, probability and cost is counted in tokens."],
-      R.tokens.caption_prompt ? [`The caption instruction is ${R.tokens.caption_prompt.tokens.length} tokens:`, chips(R.tokens.caption_prompt.tokens.slice(0, 24)), capTokMean ? `Captions average ${fmt(capTokMean, 1)} tokens for ${fmt(L.mean_words, 1)} words; ${L.truncated} hit the ${R.settings.max_new_tokens}-token cap and were cut mid-sentence.` : ""] : `Captions average ${fmt(L.mean_words, 1)} words; ${L.truncated} hit the ${R.settings.max_new_tokens}-token cap.`,
-      null, "Sennrich et al. (2016), subword units via BPE."),
-    card("Autoregressive generation and greedy decoding",
-      ["The model writes left to right. At each step it gives a probability to every token in its vocabulary, conditioned on the images and everything written so far. ", el("b", {}, "Greedy decoding"), " always takes the most likely token: deterministic and reproducible, but the most likely continuation of a repetitive text is more repetition, so long outputs can fall into loops (degeneration)."],
-      [`${pct(S.repeated_4gram_share)} of the summary's 4-grams repeat`, S.repeated_4gram_share > 0.3 ? ": a degenerate loop, cut off at the token limit." : ".", ` Across captions, ${L.near_copies} of ${L.captions} are near-copies of the one before.`],
-      "One of the three demo summaries (OR58) loops, repeating one sentence about ten times. Nucleus sampling, a repetition penalty or a no-repeat n-gram rule are the usual fixes; none was tested here.",
-      "Holtzman et al. (2020), The Curious Case of Neural Text Degeneration."),
-    card("Log-probability as confidence",
-      [el("div", { class: "formula" }, "score = (1/T) Σ log p(w", el("sub", {}, "t"), " | context)"), " The mean log-probability of the chosen tokens says how expected the text was to the model. exp(score) is the per-token geometric-mean probability. It measures fluency and familiarity, not truth: a fluent, wrong caption can score high."],
-      `${L.uncertain} of ${L.captions} captions fall below the cutoff ${fmt(d.cutoff, 3)}; scores range ${fmt(Math.min(...T.map(t => t.mean_logprob)))} to ${fmt(Math.max(...T.map(t => t.mean_logprob)))}.`,
-      U ? `Cutoff: ${U.rule} (median on those clips ${fmt(U.train_scores.median, 3)}). Whether it flags wrong captions was never validated, so the report's “uncertain” means low confidence, not a detected error.${R.e3 ? " The Judged tab plots it against E3's verdicts for this video." : ""}` : null),
-    card("Prompting: zero-shot instructions and their layout",
-      ["No training on this task: the model follows a natural-language instruction (zero-shot). Small models are sensitive to how the instruction and the answer options are laid out, and the prompt also sets a prior: telling the model it sees an aerial drone video makes drone-like descriptions likely whatever the frames show."],
-      `Caption prompt ${R.settings.prompt_id}: “${R.settings.prompt}”`,
-      E1 && E2 ? `Captions: four prompts were compared on 100 training clips by CIDEr (${sel1}); P1 was frozen before the test run. Event recognition: only the layout of the 25-name list changed, and macro-F1 on 200 training clips went ${sel2}. One name per line (P3) more than doubled it.` : null),
-    card("Rules versus meaning: keyword event detection",
-      ["“Notable events” is a rule, not a model: a window is listed when its caption contains a fixed event word. It is transparent and frozen, but lexical: it fires on any use of the word (false positives) and misses an event described in other words (false negatives). Detecting events from meaning needs entailment (NLI) or a classifier."],
-      Object.keys(ev).length ? `Event words found: ${Object.entries(ev).map(([k, v]) => `${k} ×${v}`).join(", ")}. ${ev["construction"] ? "“Crane” triggers “construction”, so a truck recovery becomes a building site." : ""}` : "No event word appears in any caption.",
-      verd ? `Across the three demo reports all ${verd.notable.invented} notable-events lines named an event that wasn't happening, and only ${E3.total.main.found} of ${E3.total.main.events} main events were named.` : null),
-    card("N-gram caption metrics: BLEU, METEOR, ROUGE-L, CIDEr",
-      ["These score a caption by its word overlap with human references. BLEU counts matching n-grams (with a brevity penalty); ROUGE-L uses the longest common subsequence; METEOR allows stems and synonyms; CIDEr-D weights n-grams by TF-IDF across the dataset and penalises length differences. None of them checks whether a claim is true."],
-      `Captions here average ${fmt(L.mean_words, 1)} words.`,
-      E1 ? [`On ${E1.clips} test clips: CIDEr ${fmt(E1.scores.CIDEr, 3)}, against ${fmt(E1.controls.shuffled_references.CIDEr, 3)} when scored against another clip's references and ${fmt(E1.controls.constant_caption.CIDEr, 3)} for one fixed caption: the captions are about the right clip. They average ${fmt(E1.outputs.mean_words, 1)} words against the references' ${fmt(E1.outputs.reference_mean_words, 1)}, and CIDEr-D penalises the gap. A human reference scores ${fmt(E1.controls.human_vs_other_references.CIDEr, 2)} against the other four, inflated because they are paraphrases of it.`] : null,
-      "Papineni et al. (2002) BLEU; Vedantam et al. (2015) CIDEr."),
-    card("Hallucination and grounding",
-      ["A caption is grounded when everything it says is in the video. Vision-language models also produce fluent content with no support: invented objects (“boats”), or the scene's most common companions (a beach gets a photographer). Overlap metrics barely notice, because an invented detail costs only a few n-grams."],
-      S.unsupported_words.length ? `The summary uses content words that no caption contains: ${S.unsupported_words.join(", ")}.` : "Every content word in the summary appears in some caption: whatever it invented, it got from the captions.",
-      verd ? `Judged against the frames, the ${verd.timeline.supported + verd.timeline.partly + verd.timeline.invented} demo captions were ${verd.timeline.supported} supported, ${verd.timeline.partly} partly supported (a detail not in the video) and ${verd.timeline.invented} invented. Reference and judge: ${E3.scorer}.` : null),
-    card("Extractive and abstractive summarisation",
-      ["An extractive summary copies spans from its source; an abstractive one rewrites them. Abstraction can compress and connect, but each rewritten word is a chance to add something the source doesn't say."],
-      `${pct(A.bigrams_in_captions)} of the summary's word pairs and ${pct(A.trigrams_in_captions)} of its triples occur verbatim in the captions; ${A.caption_words} caption words become ${A.summary_words} (${fmt(A.compression, 1)}×). This small model mostly stitches caption fragments together.`,
-      null),
-    card("Redundancy and diversity: distinct-n and novelty",
-      ["Distinct-n is the share of unique n-grams among all n-grams in a set of texts: a standard measure of how repetitive generated text is. Novelty here is the share of a caption's content words that no earlier caption used."],
-      `distinct-1 ${fmt(L.distinct_1)}, distinct-2 ${fmt(L.distinct_2)}; after the first caption the mean novelty is ${pct(mean(T.slice(1).map(t => t.novelty).filter(x => x != null)))}.${L.recurring_phrases[0] ? ` The most reused phrase, “${L.recurring_phrases[0].phrase}”, is in ${L.recurring_phrases[0].captions} of ${L.captions} captions.` : ""}`,
-      null, "Li et al. (2016), a diversity-promoting objective (distinct-n)."),
-    card("Evaluation discipline",
-      ["Results are only as good as the procedure. Here, prompts were chosen on training clips; every scoring rule, the event lists and the uncertainty cutoff were committed before the runs they score; anything designed after seeing data is labelled post hoc. The weak point is the human side: one AI annotator, no agreement figure (Cohen's κ needs two)."],
-      "This dashboard's own diagnostics are post hoc: designed after the demo videos were scored, for reading the reports, not for claims.",
-      null)];
-}
 
 // ---------- start ----------
 const fromHash = decodeURIComponent((location.hash.match(/^#run=([^&]+)/) || [])[1] || "");

@@ -130,6 +130,20 @@ flowchart LR
 
 The captioning settings, the confidence cutoff and the event lexicon were all fixed before any test flight was run. The code is in [`demo/run_mission.py`](demo/run_mission.py), and the model wrapper in [`eval/vlm.py`](eval/vlm.py).
 
+### Dashboard and replay
+
+[`demo/dashboard.py`](demo/dashboard.py) serves a local page for reading reports. Drop a video to caption it with the same frozen settings, or open a saved run. For each run the page shows the video beside its timeline, one window followed through the pipeline, how repetitive the captions are and where each word of the summary came from. For the three test flights it also shows the judgments from the evaluation. The page is served on 127.0.0.1 and loads nothing from outside. Saved runs open without the model or a GPU.
+
+```bash
+.venv/bin/python -I demo/dashboard.py             # then open http://127.0.0.1:8765
+.venv/bin/python -I demo/replay_run.py results/demo/demo_surfing_dana_point/run.json   # replay a recorded run in the terminal
+```
+
+- **Where runs go:** dropped videos and their reports go to `/tmp/airgap_dashboard` (set with `--work`), never to `results/`. One video runs at a time.
+- **Post hoc text panels:** they come from [`demo/text_diagnostics.py`](demo/text_diagnostics.py) and were designed after the test flights were scored. They are aids for reading a report, not results.
+- **GPU kernels and Math tabs:** they chart the paper's numbers, read from [`paper/generated/numbers.tex`](paper/generated/numbers.tex), and run small in-browser models that are labelled as such.
+- **Memory & bus tab:** it needs the companion [DMA-Sense](https://github.com/charithra754-boop/dma_sense) study, a simulation of a drone SoC whose camera DMA, IMU and NPU share one memory bus. Clone it to `~/Projects/dma_sense`, or pass `--related path/to/dma_sense/paper/generated/numbers.tex`.
+
 ## Evaluation
 
 Four evaluations, all zero-shot and all with their rules committed before they ran. Methods and every number: [the full evaluation report](docs/evaluation.md).
@@ -315,7 +329,7 @@ Benchmarks and evaluations write into `results/` by default, so rerunning one re
 ## Project layout
 
 ```
-demo/            the mission-report tool (run_mission.py), frame decoding, uncertainty calibration
+demo/            the mission-report tool (run_mission.py), its dashboard and replay, frame decoding, uncertainty calibration
 eval/            captioning wrapper (vlm.py), the four evaluations, gating caption check, encoder profile
 kernels/
   attention/     V1-V3 (v1.cu, v2.cu, v3.cu) with test, benchmark, profiling and breakdown drivers

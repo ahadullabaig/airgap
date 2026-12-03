@@ -1,21 +1,27 @@
 """Local dashboard: drop an aerial video, get the mission report, and read what the model wrote.
 
-    .venv/bin/python -I demo/dashboard.py [--port 8765] [--work /tmp/airgap_dashboard]
+    .venv/bin/python -I demo/dashboard.py [--port 8765] [--work /tmp/airgap_dashboard] [--related NUMBERS_TEX]
 
-then open http://127.0.0.1:8765. One page with no outside resources, bound to 127.0.0.1. Plain python3 works too
-(standard library only); the .venv adds the model's tokenizer (`tokenizers`), so the page can show subword tokens.
+then open http://127.0.0.1:8765. One page with no outside resources, bound to 127.0.0.1; a request whose Host or
+Origin names another machine is refused, and an upload must carry the page's X-Filename header, so another site
+open in the browser cannot start a run. Plain python3 works too (standard library only); the .venv adds the
+model's tokenizer (`tokenizers`), so the page can show subword tokens.
 
 - A dropped video is copied into --work (outside results/, so no committed result is touched) and captioned by
   the frozen demo, unchanged: `unshare -rn .venv/bin/python -I demo/run_mission.py --video V --offline --out D`.
   That needs the model in models/ and the .venv; one run at a time (one GPU).
 - Saved runs (results/demo/*/run.json and earlier dashboard runs) open without the model or a GPU, so the
   dashboard can be shown on any machine. Results/ is only read.
+- The text panels come from demo/text_diagnostics.py, which is post hoc (see its docstring): presentation aids,
+  not evaluations. The three demo videos' saved runs also show their E3 judgments (results/e3) and event lists
+  (eval/e3_events).
 - The GPU kernels, Memory & bus and Math tabs (demo/dashboard_extra.js) chart measured and simulated numbers
-  and run small "toy" models in the browser to show a mechanism; toys are labelled and are not results.
-- The panels come from demo/text_diagnostics.py, which is post hoc (see its docstring): presentation aids, not
-  evaluations. The concept cards quote the committed evaluation (results/e1, e2, e3) and the generated macros of
-  paper/ and of a related project (--related), read from their files; and the
-  three demo videos' saved runs also show their E3 judgments (results/e3) and event lists (eval/e3_events).
+  and run small "toy" models in the browser to show a mechanism; toys are labelled and are not results. Measured
+  numbers are read from paper/generated/numbers.tex and the committed evaluation (results/e1, e2).
+- Memory & bus, and the bus part of Math, need the companion DMA-Sense study
+  (https://github.com/charithra754-boop/dma_sense): --related points at its paper/generated/numbers.tex
+  (default ~/Projects/dma_sense), and its config/params.toml is read from the same checkout. Without it those
+  parts say what they need and the rest of the page works.
 """
 
 import argparse
@@ -29,7 +35,7 @@ import time
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, unquote, urlparse
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "demo"))
@@ -40,6 +46,7 @@ VENV_PY = ROOT / ".venv" / "bin" / "python"
 VIDEO_EXT = {".mp4", ".webm", ".mkv", ".mov", ".avi", ".m4v"}
 MIME = {".mp4": "video/mp4", ".m4v": "video/mp4", ".webm": "video/webm", ".mkv": "video/x-matroska",
         ".mov": "video/quicktime", ".avi": "video/x-msvideo"}
+LOCAL_HOSTS = {"127.0.0.1", "localhost"}  # any port, so a forwarded port still works
 PAGE = Path(__file__).resolve().parent / "dashboard.html"
 EXTRA_JS = Path(__file__).resolve().parent / "dashboard_extra.js"
 _tokenizer = None
@@ -187,44 +194,73 @@ class State:
         p = p if p.is_absolute() else ROOT / p
         return p if p.is_file() else None
 
+    def snapshot(self) -> dict | None:
+        """The current job for /api/status, copied under the lock (the run thread keeps changing it)."""
+        with self.lock:
+            return self.job and {k: list(v) if k == "log" else v for k, v in self.job.items() if k != "dir"}
+
     def start(self, name: str, body_reader, length: int) -> str:
         stem = re.sub(r"[^A-Za-z0-9_-]+", "_", Path(name).stem)[:60] or "video"
         ext = Path(name).suffix.lower()
         if ext not in VIDEO_EXT:
             raise ValueError(f"not a video file type this dashboard accepts: {ext or '(none)'}")
-        with self.lock:
-            if self.job and self.job["state"] == "running":
+        if length <= 0:
+            raise ValueError("the upload is empty")
+        with self.lock:  # a job is busy from its first byte, so two drops cannot both reach the GPU
+            if self.job and self.job["state"] in ("uploading", "running"):
                 raise RuntimeError("a run is already in progress")
-            d = self.work / f"{time.strftime('%Y%m%d-%H%M%S')}_{stem}"
+            base = f"{time.strftime('%Y%m%d-%H%M%S')}_{stem}"
+            d, k = self.work / base, 1
+            while d.exists():
+                d, k = self.work / f"{base}-{k}", k + 1
             d.mkdir(parents=True)
-            self.job = {"state": "uploading", "name": name, "dir": d, "log": [], "run_id": None}
+            job = self.job = {"state": "uploading", "name": name, "dir": d, "log": [], "run_id": None}
         video = d / f"{stem}{ext}"
-        with open(video, "wb") as f:
-            left = length
-            while left:
-                chunk = body_reader.read(min(left, 1 << 20))
-                if not chunk:
-                    break
-                f.write(chunk)
-                left -= len(chunk)
+        try:
+            with open(video, "wb") as f:
+                left = length
+                while left:
+                    chunk = body_reader.read(min(left, 1 << 20))
+                    if not chunk:
+                        break
+                    f.write(chunk)
+                    left -= len(chunk)
+            if left:
+                raise ValueError(f"the upload stopped after {length - left:,} of {length:,} bytes; nothing was run")
+        except BaseException as e:  # a short body, a full disk or a dropped connection: release the job
+            shutil.rmtree(d, ignore_errors=True)
+            with self.lock:
+                job |= {"state": "failed", "error": str(e) or type(e).__name__}
+            raise
         cmd = (["unshare", "-rn"] if self.unshare else []) + [
             str(VENV_PY), "-I", str(ROOT / "demo" / "run_mission.py"), "--video", str(video), "--offline",
             "--out", str(d)]
-        self.job |= {"state": "running", "cmd": " ".join(cmd), "started": time.time()}
-        threading.Thread(target=self._run, args=(cmd, d), daemon=True).start()
+        with self.lock:
+            job |= {"state": "running", "cmd": " ".join(cmd), "started": time.time()}
+        threading.Thread(target=self._run, args=(job, cmd, d), daemon=True).start()
         return f"new/{d.name}"
 
-    def _run(self, cmd, d: Path):
-        job = self.job
-        proc = subprocess.Popen(cmd, cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
-                                bufsize=1)
-        for line in proc.stdout:
-            job["log"].append(line.rstrip())
-            del job["log"][:-400]
-        proc.wait()
-        ok = proc.returncode == 0 and (d / "run.json").is_file()
-        job |= {"state": "done" if ok else "failed", "returncode": proc.returncode,
-                "run_id": f"new/{d.name}" if ok else None, "seconds": round(time.time() - job["started"], 1)}
+    def _run(self, job: dict, cmd, d: Path):
+        proc, error = None, None
+        try:
+            proc = subprocess.Popen(cmd, cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+                                    errors="replace", bufsize=1)
+            for line in proc.stdout:
+                with self.lock:
+                    job["log"].append(line.rstrip())
+                    del job["log"][:-400]
+            proc.wait()
+        except Exception as e:  # noqa: BLE001 - whatever happens, the job must end, or no video can be run again
+            error = f"the dashboard lost the run: {e!r}"
+            if proc and proc.poll() is None:
+                proc.kill()
+                proc.wait()
+        finally:
+            rc = proc.returncode if proc else None
+            ok = error is None and rc == 0 and (d / "run.json").is_file()
+            with self.lock:
+                job |= {"state": "done" if ok else "failed", "returncode": rc, "run_id": f"new/{d.name}" if ok else None,
+                        "seconds": round(time.time() - job["started"], 1)} | ({"error": error} if error else {})
 
 
 def make_handler(state: State):
@@ -249,7 +285,20 @@ def make_handler(state: State):
         def run_dir(self, q) -> Path | None:
             return state.runs().get(q.get("id", [""])[0])
 
+        def local(self) -> bool:
+            """Serve only requests addressed to this machine by name (no DNS rebinding) and, when the browser
+            says where they come from, sent by a page on this machine."""
+            host = urlparse("//" + self.headers.get("Host", "")).hostname
+            origin = self.headers.get("Origin")
+            if host in LOCAL_HOSTS and (origin is None or urlparse(origin).hostname in LOCAL_HOSTS):
+                return True
+            self.json({"error": "this dashboard only answers requests to 127.0.0.1 or localhost from its own page"},
+                      403)
+            return False
+
         def do_GET(self):
+            if not self.local():
+                return
             u = urlparse(self.path)
             q = parse_qs(u.query)
             if u.path == "/":
@@ -257,9 +306,9 @@ def make_handler(state: State):
             if u.path == "/extra.js":
                 return self.send(200, EXTRA_JS.read_bytes(), "text/javascript; charset=utf-8")
             if u.path == "/api/status":
-                job = state.job and {k: v for k, v in state.job.items() if k != "dir"}
                 return self.json({"model": MODEL.is_dir(), "venv": VENV_PY.is_file(), "unshare": state.unshare,
-                                  "tokenizer": tokenizer() is not None, "work": str(state.work), "job": job})
+                                  "tokenizer": tokenizer() is not None, "work": str(state.work),
+                                  "job": state.snapshot()})
             if u.path == "/api/evaluation":
                 return self.json(evaluation(state.related))
             if u.path == "/api/tokenize":
@@ -279,10 +328,11 @@ def make_handler(state: State):
                         "summary": tokenize(diag["summary"]["raw"]) if diag["summary"]["raw"] else None,
                         "captions": [len(t["ids"]) for t in map(tokenize, (w["caption"] for w in diag["timeline"]))]
                         if tokenizer() else None}
+                summ = run["summary"] if isinstance(run["summary"], dict) else {}  # older runs: the text only
                 return self.json({"id": q["id"][0], "video": run["video"], "settings": run["settings"],
                                   "uncertainty": run.get("uncertainty"), "summary_cfg": {
-                                      k: v for k, v in run["summary"].items() if k in ("max_new_tokens", "truncated",
-                                                                                       "prompt_tokens")},
+                                      k: v for k, v in summ.items() if k in ("max_new_tokens", "truncated",
+                                                                             "prompt_tokens")},
                                   "summary_prompt": sp, "tokens": toks, "e3": e3_for(q["id"][0]),
                                   "timing_s": run["timing_s"], "env": run.get("env", {}),
                                   "per_window_s": run.get("per_window_s"), "memory_mib": run.get("memory_mib"),
@@ -303,17 +353,24 @@ def make_handler(state: State):
         def send_video(self, path: Path):
             size = path.stat().st_size
             ctype = MIME.get(path.suffix.lower(), "application/octet-stream")
-            m = re.match(r"bytes=(\d*)-(\d*)", self.headers.get("Range", ""))
+            # One range, "bytes=a-b", "bytes=a-" or "bytes=-n"; anything else (several ranges) gets the whole file.
+            m = re.fullmatch(r"bytes=(\d*)-(\d*)", self.headers.get("Range", "").strip())
+            partial = bool(m and (m[1] or m[2]))
             start, end = 0, size - 1
-            if m and (m[1] or m[2]):
-                start, end = (int(m[1]), int(m[2]) if m[2] else size - 1) if m[1] else (size - int(m[2]), size - 1)
-                end = min(end, size - 1)
+            if partial:
+                if m[1]:
+                    start, end = int(m[1]), min(int(m[2]), size - 1) if m[2] else size - 1
+                else:
+                    start = max(0, size - int(m[2]))
+                if start >= size or start > end:  # also "bytes=-0", and any range of an empty file
+                    return self.send(HTTPStatus.REQUESTED_RANGE_NOT_SATISFIABLE, b"", ctype,
+                                     {"Content-Range": f"bytes */{size}", "Accept-Ranges": "bytes"})
             n = end - start + 1
-            self.send_response(HTTPStatus.PARTIAL_CONTENT if m else HTTPStatus.OK)
+            self.send_response(HTTPStatus.PARTIAL_CONTENT if partial else HTTPStatus.OK)
             self.send_header("Content-Type", ctype)
             self.send_header("Accept-Ranges", "bytes")
             self.send_header("Content-Length", str(n))
-            if m:
+            if partial:
                 self.send_header("Content-Range", f"bytes {start}-{end}/{size}")
             self.end_headers()
             if self.command == "HEAD":
@@ -331,15 +388,25 @@ def make_handler(state: State):
                     n -= len(chunk)
 
         def do_POST(self):
+            if not self.local():
+                return
             if urlparse(self.path).path != "/api/upload":
                 return self.json({"error": "not found"}, 404)
+            # The page sends the file name URL-encoded in this header. A custom header also means a page on another
+            # site cannot send this request without a CORS preflight, which this server never answers.
+            name = unquote(self.headers.get("X-Filename", ""))
+            if not name:
+                return self.json({"error": "missing X-Filename header"}, 400)
             if not (MODEL.is_dir() and VENV_PY.is_file()):
                 return self.json({"error": f"cannot caption here: needs the model in {MODEL.relative_to(ROOT)} "
                                            f"and the .venv (uv sync). Saved runs still open."}, 409)
             try:
-                rid = state.start(self.headers.get("X-Filename", "video.mp4"), self.rfile,
-                                  int(self.headers.get("Content-Length", 0)))
-            except (ValueError, RuntimeError) as e:
+                length = int(self.headers.get("Content-Length", ""))
+            except ValueError:
+                return self.json({"error": "missing Content-Length"}, 411)
+            try:
+                rid = state.start(name, self.rfile, length)
+            except (ValueError, RuntimeError, OSError) as e:
                 return self.json({"error": str(e)}, 409)
             self.json({"run_id": rid})
 
@@ -352,7 +419,8 @@ def main():
     ap.add_argument("--work", type=Path, default=Path("/tmp/airgap_dashboard"),
                     help="where dropped videos and their runs go (keep it outside results/)")
     ap.add_argument("--related", type=Path, default=RELATED_NUMBERS,
-                    help="a related project's generated numbers.tex, quoted by the memory and bus concept cards")
+                    help="the DMA-Sense study's paper/generated/numbers.tex (github.com/charithra754-boop/dma_sense), "
+                         "for the Memory & bus tab and the bus part of the Math tab")
     a = ap.parse_args()
     work = a.work.resolve()
     if (ROOT / "results") in [work, *work.parents]:
@@ -363,7 +431,7 @@ def main():
           f"network namespace (unshare -rn): {'yes' if state.unshare else 'no, --offline guard only'}")
     if not (MODEL.is_dir() and VENV_PY.is_file()):
         print("new videos cannot be captioned here; saved runs still open")
-    print(f"related numbers: {a.related if state.related else 'not found; those cards show the concept only'}")
+    print(f"related numbers: {a.related if state.related else 'not found (clone github.com/charithra754-boop/dma_sense to ~/Projects/dma_sense, or pass --related); the Memory & bus tab will say what it needs'}")
     if shutil.which("unshare") is None:
         print("unshare not found")
     print(f"open http://127.0.0.1:{a.port}  (runs go to {work})", flush=True)
