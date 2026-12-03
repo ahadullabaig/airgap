@@ -7,7 +7,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 Two course projects on one codebase, both on one RTX 3050 Laptop GPU (4 GB, 16 SMs, `sm_86`):
 
 - **Part B (Parallel Programming): a paper**, "Fewer Frames Beat Smarter Kernels" (`paper/`, full draft). FP32 attention kernels V1 (naive), V2 (tiled) and V3 (fused, online softmax) at the SmolVLM2 vision encoder's shape (12 heads, N = 1024, d = 64), plus a measured section on why temporal gating does not pay.
-- **Part A (NLP): an offline aerial-video captioner** on SmolVLM2-500M, with evaluations E1-E4. The demo (`demo/run_mission.py`), E1, E2 and E3 exist (E3 on the three demo videos in `eval/e3_events/`, before any freeze), E4 is tagged, and the evaluation is written up in `docs/evaluation.md`; every item in `PLAN.md` section 2.6 is done except the acceptance test, which was run and failed (its result is reported).
+- **Part A (NLP): an offline aerial-video captioner** on SmolVLM2-500M, with evaluations E1-E4. The demo (`demo/run_mission.py`, with a local dashboard and replay for reading its reports), E1, E2 and E3 exist (E3 on the three demo videos in `eval/e3_events/`, before any freeze), E4 is tagged, and the evaluation is written up in `docs/evaluation.md`; every item in `PLAN.md` section 2.6 is done except the acceptance test, which was run and failed (its result is reported).
 
 `PLAN.md` holds every decision with its date, including the gate decision (section 3.3): the gated kernel G1 is future work. `DATA.md` lists the data sources and their terms.
 
@@ -67,6 +67,9 @@ make -C kernels/microbench run                     # FMA, DRAM and launch limits
 # Evaluations: subcommands, resumable
 # Demo: one offline report per video (default output results/demo/<video name>/report.md and run.json)
 unshare -rn .venv/bin/python -I demo/run_mission.py --video data/clips/x.mp4 --offline [--out DIR]
+# Dashboard at http://127.0.0.1:8765: drop a video (runs go to --work, default /tmp/airgap_dashboard) or open a saved run
+.venv/bin/python -I demo/dashboard.py [--port 8765] [--work DIR] [--related ~/Projects/dma_sense/paper/generated/numbers.tex]
+.venv/bin/python -I demo/replay_run.py results/demo/<video>/run.json [--speed 2]   # replay a recorded run; no model or GPU
 .venv/bin/python -I eval/e1.py {precheck,select,run,memory,score}
 .venv/bin/python -I eval/e2.py {select,run,score}
 .venv/bin/python -I eval/e4.py {select,show,count}       # E4: 50 clips for the team to tag
@@ -153,6 +156,12 @@ Use this section when either check under [Which machine](#which-machine) fails.
 - `Captioner.generate(..., logprobs=True)` adds the caption's mean token log-probability without changing the caption; `Captioner.text_inputs` builds a text-only prompt.
 - Develop the demo on footage that is not a demo video (`data/clips/sheboygan_falls.webm`, or ERA train clips joined in a scratch folder), and send development output outside `results/`.
 - For E3, each demo video's event list must be written and committed before any report is generated for it.
+- The dashboard is for reading reports: `demo/dashboard.py` (server) with `dashboard.html` and `dashboard_extra.js` (the GPU kernels, Memory & bus and Math tabs).
+  - **Server:** it reads `results/` and never writes there. Dropped videos run the unchanged `run_mission.py` into `--work`, one at a time. It answers only requests to 127.0.0.1 or localhost from its own page.
+  - **Numbers on the page:** read them from the generated macros through `/api/evaluation`. In the page, `P("Name")` reads the paper's macros and `Q("Name")` reads the related study's. Don't type a number into the page that a result file holds.
+  - **The related study:** DMA-Sense (https://github.com/charithra754-boop/dma_sense), a drone-SoC memory-bus simulation built on this repo. `--related` (default `~/Projects/dma_sense/paper/generated/numbers.tex`) also loads its `config/params.toml`. Without it, those parts of the page say what they need.
+  - **Post hoc panels:** `demo/text_diagnostics.py` was designed after the demo videos were scored. Its numbers do not belong in `docs/evaluation.md` or the paper.
+  - **Replay:** `demo/replay_run.py` replays a recorded `run.json` in the terminal at its recorded pace. When showing it, say it is a replay.
 
 **Paper edits.**
 - The limit is 8 pages. The draft is 6, with the last page filled to the bottom of both columns, and the authors want the last page kept nearly full. After any edit, check the page count and look at the last page.

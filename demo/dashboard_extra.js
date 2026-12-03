@@ -200,7 +200,7 @@ const RP = () => EVAL?.related_params || {};
 function viewBus() {
   const rel = hasRelated() && RP().dram;
   return [
-    el("section", {}, el("h2", {}, "A shared bus, simulated in your browser"), rel ? busSim() : el("p", { class: "note" }, "Needs the related bus study's parameter file (--related).")),
+    el("section", {}, el("h2", {}, "A shared bus, simulated in your browser"), rel ? busSim() : el("p", { class: "note" }, "Needs the DMA-Sense bus study (github.com/charithra754-boop/dma_sense): clone it to ~/Projects/dma_sense, or start the dashboard with --related pointing at its paper/generated/numbers.tex.")),
     el("div", { class: "grid2" },
       el("section", {}, el("h2", {}, "Utilisation and the saturation knee"), rel ? kneeCalc() : el("p", { class: "note" }, "Needs the bus study.")),
       el("section", {}, el("h2", {}, "Power cap and the DVFS governor"), rel ? powerSim() : el("p", { class: "note" }, "Needs the bus study."))),
@@ -226,28 +226,31 @@ function simulateBus({ policy, burst, fps, ms, params }) {
   }
   for (let t = imuT * 0.37; t < end; t += imuT * (0.98 + 0.04 * rand())) ev.push([t, "imu", imuB]);
   ev.sort((a, b) => a[0] - b[0]);
-  const q = { imu: [], npu: [], cam: [] }, order = ["imu", "npu", "cam"];
+  // Queues are arrays read from a head index: shift() copies the array, and past the knee the camera and NPU
+  // queues grow to many thousands of requests, which froze the page for seconds at a time.
+  const q = { imu: [], npu: [], cam: [] }, head = { imu: 0, npu: 0, cam: 0 }, order = ["imu", "npu", "cam"];
+  const waiting = k => q[k].length - head[k];
   let t = 0, i = 0, rr = 0, busy = 0;
   const log = [], waits = [];
-  while (i < ev.length || order.some(k => q[k].length)) {
+  while (i < ev.length || order.some(waiting)) {
     while (i < ev.length && ev[i][0] <= t) { const [ta, k, b] = ev[i++]; q[k].push({ ta, left: b }); }
-    const ready = order.filter(k => q[k].length);
+    const ready = order.filter(waiting);
     if (!ready.length) { t = ev[i][0]; continue; }
     let k;
-    if (policy === "rr") { for (let j = 0; j < 3; j++) { const c = order[(rr + j) % 3]; if (q[c].length) { k = c; rr = (rr + j + 1) % 3; break; } } }
+    if (policy === "rr") { for (let j = 0; j < 3; j++) { const c = order[(rr + j) % 3]; if (waiting(c)) { k = c; rr = (rr + j + 1) % 3; break; } } }
     else k = ready[0];                                   // fixed priority: IMU > NPU > camera
-    const r = q[k][0];
+    const r = q[k][head[k]];
     let piece = r.left;
     if (k === "cam" && policy === "cap") piece = Math.min(piece, cap);
     if (k === "cam" && policy === "adaptive") {
-      const imuSoon = q.imu.length || (i < ev.length && ev.slice(i, i + 50).some(e => e[1] === "imu" && e[0] < t + svc(piece)));
+      const imuSoon = waiting("imu") || (i < ev.length && ev.slice(i, i + 50).some(e => e[1] === "imu" && e[0] < t + svc(piece)));
       if (imuSoon) piece = Math.min(piece, split);
     }
     const d = svc(piece);
     if (k === "imu") waits.push(t - r.ta);
     if (t > 50e6 && t < 56e6) log.push([t, d, k]);       // a window after the NPU has started reading
     t += d; busy += d; r.left -= piece;
-    if (r.left <= 0) q[k].shift();
+    if (r.left <= 0) head[k]++;
     if (t > end * 1.5) break;                            // overloaded: stop
   }
   waits.sort((a, b) => a - b);
@@ -330,7 +333,9 @@ function powerSim() {
 }
 
 function cacheSim() {
-  let size = 16, ways = 4, line = 32, pattern = "seq", stride = 64;
+  // Defaults and the timings quoted below come from the bus study's parameter file when it is loaded.
+  const pc = RP().cache, pd = RP().dram;
+  let size = pc?.size_KB ?? 16, ways = pc?.ways ?? 4, line = pc?.line_B ?? 32, pattern = "seq", stride = 64;
   const box = el("div");
   const trace = () => {
     const n = 4096, out = [], r = rng(3), ws = size * 1024 * 2;
@@ -359,9 +364,9 @@ function cacheSim() {
   return [ctlRow(select("access pattern", [["seq", "sequential scan (4-byte words)"], ["stride", "strided"], ["rand", "random, working set 2× the cache"], ["col", "column walk of a row-major matrix"]], pattern, v => { pattern = v; draw(); }),
     slider("stride (bytes)", 4, 512, 4, stride, v => { stride = v; draw(); }),
     slider("cache size (KB)", 1, 64, 1, size, v => { size = v; draw(); }),
-    select("associativity", [["1", "direct-mapped"], ["2", "2-way"], ["4", "4-way"], ["8", "8-way"]], "4", v => { ways = +v; draw(); }),
-    select("line size", [["16", "16 B"], ["32", "32 B"], ["64", "64 B"]], "32", v => { line = +v; draw(); })), box,
-    toy("A set-associative LRU cache over 4,096 word accesses. Average access time assumes a 10 ns hit and a 60 ns miss penalty (between the study's 30 ns SDRAM row hit and 90 ns row miss). A sequential scan hits on all but the first word of each line; a column walk over a row-major matrix touches a new line every access, which is why the GPU kernels tile their matrices. Defaults match the study's 16 KB 4-way cache with 32-byte lines.")];
+    select("associativity", [["1", "direct-mapped"], ["2", "2-way"], ["4", "4-way"], ["8", "8-way"]], String(ways), v => { ways = +v; draw(); }),
+    select("line size", [["16", "16 B"], ["32", "32 B"], ["64", "64 B"]], String(line), v => { line = +v; draw(); })), box,
+    toy(`A set-associative LRU cache over 4,096 word accesses. Average access time assumes a 10 ns hit and a 60 ns miss penalty${pd ? ` (between the study's ${pd.row_hit_ns} ns SDRAM row hit and ${pd.row_miss_ns} ns row miss)` : ""}. A sequential scan hits on all but the first word of each line; a column walk over a row-major matrix touches a new line every access, which is why the GPU kernels tile their matrices.${pc ? ` Defaults match the study's ${pc.size_KB} KB ${pc.ways}-way cache with ${pc.line_B}-byte lines.` : ""}`)];
 }
 
 function studyCharts() {
@@ -388,10 +393,10 @@ function viewMath() {
   const d = R.diag, T = d.timeline, w = T.find(x => x.index === sel) || T[0], E1 = EVAL?.e1, E2 = EVAL?.e2, p = RP();
   const L = d.language, A = d.summary.anatomy;
   const w2 = T[Math.min(T.length - 1, 1)];
-  const jac = (() => { const a = new Set(w.caption.toLowerCase().match(/[a-z]+/g)), b = new Set(w2.caption.toLowerCase().match(/[a-z]+/g)); const i = [...a].filter(x => b.has(x)).length; return [i, new Set([...a, ...b]).size]; })();
+  const jac = w && (() => { const a = new Set(w.caption.toLowerCase().match(/[a-z]+/g)), b = new Set(w2.caption.toLowerCase().match(/[a-z]+/g)); const i = [...a].filter(x => b.has(x)).length; return [i, new Set([...a, ...b]).size]; })();
   const gap = E1?.length_gap, lp = gap != null ? Math.exp(-(gap ** 2) / (2 * 36)) : null;
   const N = 1024, H_ = 12, dd = 64;
-  const text = [
+  const text = !w ? [el("p", { class: "note" }, "No window of this run was captioned, so the worked examples that use its captions are left out.")] : [
     mathBlock("Next-token probability and greedy decoding", ["p(w | context) = e", el("sup", {}, "z", sub("w")), " ÷ Σ", sub("j"), " e", el("sup", {}, "z", sub("j")), "      w", sub("t"), " = argmax", sub("w"), " p(w | images, w", sub("<t"), ")"],
       "The model outputs a score z for every token in its vocabulary; softmax turns scores into probabilities. Greedy decoding takes the most likely token at every step.",
       `This run used ${R.settings.decoding} decoding, at most ${R.settings.max_new_tokens} new tokens per caption.`),
@@ -459,7 +464,7 @@ function viewMath() {
       mathBlock("Equal-budget comparison", ["|r̄", sup("π"), sub("DRAM"), " − r̄", sup("drop"), sub("DRAM"), "| ≤ ε", sub("b"), "      |E", sup("π"), " − E", sup("drop"), "| ≤ ε", sub("e")],
         "A scheduler π is compared with frame dropping only after the dropping rate δ is tuned so both use the same DRAM bandwidth and energy: otherwise the cheaper one wins by spending less, not by being smarter.",
         `Adaptive splitting against matched dropping at ${Q("policyFps")} fps: IMU p99 ${Q("dImuAdaptOneTwenty")} µs (paired bootstrap). The same rule decided the gating question on the GPU: gated encoders against dense encoding at a lower frame rate, at equal cost.`)];
-  })() : [el("p", { class: "note" }, "The bus study's formulas need its parameter file (--related).")];
+  })() : [el("p", { class: "note" }, "The bus study's formulas need the DMA-Sense study (github.com/charithra754-boop/dma_sense); see the Memory & bus tab.")];
   return [
     el("section", {}, el("h2", {}, "Text and generation"), text),
     el("section", {}, el("h2", {}, "Computing in parallel"), par),
